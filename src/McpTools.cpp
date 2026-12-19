@@ -32,6 +32,54 @@ const char kBusHistoryConfigSet[] = R"J({"type":"object","properties":{
 "safetyMarginBytes":{"type":"integer","minimum":0}},
 "additionalProperties":false})J";
 
+const char kBusesCanRead[] = R"J({"type":"object","properties":{
+"durationMs":{"type":"integer","minimum":0,"maximum":5000,"default":1000,"description":"How long to listen"},
+"mode":{"type":"string","enum":["parsed","raw"],"default":"parsed","description":"parsed: OBD-II / NMEA 2000 decoded, other frames raw"},
+"maxFrames":{"type":"integer","minimum":1,"maximum":500,"default":200}},
+"additionalProperties":false})J";
+
+const char kBusesSerialRead[] = R"J({"type":"object","properties":{
+"durationMs":{"type":"integer","minimum":0,"maximum":5000,"default":1000,"description":"How long to listen"},
+"mode":{"type":"string","enum":["parsed","raw"],"default":"parsed","description":"parsed: NMEA 0183 decoded"},
+"maxLines":{"type":"integer","minimum":1,"maximum":200,"default":100}},
+"additionalProperties":false})J";
+
+const char kBusesCanConfig[] = R"J({"type":"object","properties":{
+"bitrate":{"oneOf":[{"type":"integer","enum":[125000,250000,500000,1000000]},{"type":"string","enum":["auto"]}],"description":"Persisted across reboots. \"auto\" (the default) listens at 250k, 500k, then 1M for 2 s each and keeps the first rate with valid traffic; if none has any, reads report bitrate not detected until a rate is set"},
+"listenOnly":{"type":"boolean","description":"false = normal mode (ACKs and can transmit). Every boot starts listen-only. The TX-EN switch can force listen-only."}},
+"additionalProperties":false})J";
+
+const char kBusesCanSend[] = R"J({"type":"object","properties":{
+"id":{"type":"integer","minimum":0,"maximum":536870911,"description":"CAN identifier"},
+"extended":{"type":"boolean","description":"29-bit identifier (default: id > 0x7FF)"},
+"rtr":{"type":"boolean","default":false},
+"data":{"type":"string","description":"Up to 8 bytes as hex, e.g. \"02010c\""}},
+"required":["id"],"additionalProperties":false})J";
+
+const char kBusesSerialConfig[] = R"J({"type":"object","properties":{
+"baud":{"type":"integer","minimum":1200,"maximum":921600,"description":"4800 for NMEA 0183, 38400 for AIS"},
+"invertRx":{"type":"boolean","description":"Invert RX polarity"},
+"invertTx":{"type":"boolean","description":"Invert TX polarity"}},
+"additionalProperties":false})J";
+
+const char kQwiicPower[] = R"J({"type":"object","properties":{
+"action":{"type":"string","enum":["on","off","cycle"],"default":"cycle"},
+"offMs":{"type":"integer","minimum":10,"maximum":5000,"default":200,"description":"Off time for cycle"}},
+"additionalProperties":false})J";
+
+const char kPowerConfig[] = R"J({"type":"object","properties":{
+"mode":{"type":"string","enum":["performance","balanced","low"],"description":"performance: 240 MHz, no power save. balanced (default): 80-240 MHz frequency scaling and WiFi modem sleep. low: balanced plus automatic light sleep whenever every task is idle (CAN and the serial bus keep it awake while they run)"},
+"sleep":{"type":"string","enum":["auto","never"],"description":"Deep sleep when the engine is off (boards with a VIN wake comparator: ESP32MCPBoard OBD)"},
+"chargingVin":{"type":"number","minimum":12.5,"maximum":15,"description":"VIN at or above this = alternator charging: stay awake (default 13.2)"},
+"lowBatteryVin":{"type":"number","minimum":10.5,"maximum":12.6,"description":"Below this for lowBatteryHoldMs: sleep at once, wake only on engine start or the poll timer (default 11.8)"},
+"idleBeforeSleepMs":{"type":"integer","minimum":10000,"description":"Engine off this long (and CAN / clients quiet) before sleeping (default 300000)"},
+"wakeGraceMs":{"type":"integer","minimum":10000,"description":"Same, after a wake that was not a power-on (default 60000)"},
+"canQuietMs":{"type":"integer","minimum":1000},"clientQuietMs":{"type":"integer","minimum":1000},
+"lowBatteryHoldMs":{"type":"integer","minimum":1000},
+"pollMs":{"type":"integer","minimum":60000,"description":"Timer wake while asleep (default 1800000)"},
+"maxQuietCanWakes":{"type":"integer","minimum":1,"maximum":20,"description":"CAN wakes in a row with no charging or client before CAN wake is disarmed (default 3)"}},
+"additionalProperties":false})J";
+
 const char kMetricsList[] = R"J({"type":"object","properties":{
 "category":{"type":"string","description":"Only metrics in this category"}},
 "additionalProperties":false})J";
@@ -142,6 +190,33 @@ void registerMcpTools(MCPServer& s) {
         kBusHistoryConfigSet,
         "Resize the bus history buffers and persist the configuration. Clears the captured "
         "history.", false, true, true, false));
+    s.registerTool(tool("buses_can_read", "Read CAN bus", "buses/can/read", kBusesCanRead,
+        "Listen to the CAN bus for a moment and return the frames seen: OBD-II and NMEA 2000 "
+        "decoded, others raw. Includes bus state (bitrate, mode, error counters).",
+        true, false, false, true));
+    s.registerTool(tool("buses_serial_read", "Read serial bus", "buses/serial/read", kBusesSerialRead,
+        "Listen to the serial bus (UART1, NMEA 0183 by default) for a moment and return the "
+        "lines seen, raw or decoded.", true, false, false, true));
+    s.registerTool(tool("buses_can_config", "Configure CAN bus", "buses/can/config", kBusesCanConfig,
+        "Set the CAN bitrate and listen-only / normal mode. Normal mode makes the device "
+        "acknowledge frames on a live vehicle or boat network.", false, false, true, true));
+    s.registerTool(tool("buses_can_send", "Send CAN frame", "buses/can/send", kBusesCanSend,
+        "Transmit one CAN frame. Needs normal mode and, on ESP32MCPBoard, the TX-EN switch ON "
+        "(error txDisabledByHardware otherwise). Acts on a live network.",
+        false, true, false, true));
+    s.registerTool(tool("buses_serial_config", "Configure serial bus", "buses/serial/config",
+        kBusesSerialConfig, "Set the UART1 baud rate and RX / TX polarity (persisted).",
+        false, false, true, false));
+    s.registerTool(tool("qwiic_power", "Qwiic power", "qwiic/power", kQwiicPower,
+        "Switch or power-cycle the Qwiic 3V3 rail (also the I2C pull-ups), then recover the "
+        "I2C bus. Run sensors_scan afterwards.", false, false, false, false));
+    s.registerTool(tool("power_status", "Power status", "power/status", kEmpty,
+        "Runtime power mode, CPU frequency, what blocks light sleep, VIN and power source, and on "
+        "the OBD board the deep-sleep state: wake cause, time until sleep, wake-loop guard.",
+        true, false, true, false));
+    s.registerTool(tool("power_config", "Configure power", "power/config", kPowerConfig,
+        "Set the runtime power mode and the deep-sleep policy (persisted). Returns power_status.",
+        false, false, true, false));
     s.registerTool(tool("metrics_list", "List metrics", "metrics/list", kMetricsList,
         "Names, types and categories of the device metrics.", true, false, true, false));
     s.registerTool(tool("metrics_get", "Get metrics", "metrics/get", kMetricsGet,

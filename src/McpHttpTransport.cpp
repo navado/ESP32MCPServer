@@ -28,7 +28,8 @@ public:
 
     bool canHandle(AsyncWebServerRequest* req) const override {
         return req->url() == "/mcp" &&
-               (req->method() & (HTTP_POST | HTTP_GET | HTTP_DELETE | HTTP_OPTIONS));
+               (req->method() == HTTP_POST || req->method() == HTTP_GET ||
+                req->method() == HTTP_DELETE || req->method() == HTTP_OPTIONS);
     }
     bool isRequestHandlerTrivial() const override { return false; }
 

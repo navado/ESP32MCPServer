@@ -41,9 +41,9 @@ struct NetworkRequest {
     String data;
 };
 
-class NetworkManager {
+class McpNetworkManager {
 public:
-    NetworkManager();
+    McpNetworkManager();
     void begin();
     bool isConnected();
     String getIPAddress();
@@ -53,7 +53,7 @@ public:
     // Exposed as public so tests can set credentials without HTTP.
     void saveCredentials(const String& ssid, const String& password);
 
-    // Wire in a DiscoveryManager so NetworkManager can notify it when the
+    // Wire in a DiscoveryManager so McpNetworkManager can notify it when the
     // network connects or disconnects.  Call before begin().
     void setDiscoveryManager(DiscoveryManager* dm);
 

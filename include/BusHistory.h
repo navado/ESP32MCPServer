@@ -63,8 +63,8 @@ public:
 
     // Push an entry.  Overwrites the oldest slot when full.
     void push(const T& item) {
-        if (cap_ == 0) return;
         std::lock_guard<std::mutex> lk(mu_);
+        if (cap_ == 0) return;   // checked under the lock: resize() may run concurrently
         buf_[head_] = item;
         head_ = (head_ + 1) % cap_;
         if (count_ < cap_) ++count_;

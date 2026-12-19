@@ -1,7 +1,7 @@
 #pragma once
 // Arduino.h stub for native (Linux) builds.
 // Provides String, HardwareSerial, time functions, and Arduino constants
-// that are used by MetricsSystem, uLogger, and NetworkManager.
+// that are used by MetricsSystem, uLogger, and McpNetworkManager.
 
 #include <stdint.h>
 #include <stddef.h>

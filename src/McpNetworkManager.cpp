@@ -1,4 +1,4 @@
-#include "NetworkManager.h"
+#include "McpNetworkManager.h"
 #include "DiscoveryManager.h"
 #include "BusHistory.h"
 #ifndef NATIVE_TEST
@@ -9,7 +9,7 @@
 #include <ArduinoJson.h>
 
 
-NetworkManager::NetworkManager() 
+McpNetworkManager::McpNetworkManager() 
     : state(NetworkState::INIT),
       server(80),
       ws("/ws"),
@@ -17,21 +17,21 @@ NetworkManager::NetworkManager()
       lastConnectAttempt(0) {
 }
 
-void NetworkManager::setDiscoveryManager(DiscoveryManager* dm) {
+void McpNetworkManager::setDiscoveryManager(DiscoveryManager* dm) {
     discovery_ = dm;
 }
 
-void NetworkManager::setBusHistory(mcp::BusHistory* bh) {
+void McpNetworkManager::setBusHistory(mcp::BusHistory* bh) {
     busHistory_ = bh;
 }
 
 #ifndef NATIVE_TEST
-void NetworkManager::setOTAManager(OTAManager* ota) {
+void McpNetworkManager::setOTAManager(OTAManager* ota) {
     ota_ = ota;
 }
 #endif
 
-void NetworkManager::begin() {
+void McpNetworkManager::begin() {
     // Initialize the lwIP/TCP stack (esp_netif_init) before anything else —
     // and before starting the async web server.  AsyncTCP calls
     // tcpip_api_call() in AsyncServer::begin(), which asserts with
@@ -49,7 +49,7 @@ void NetworkManager::begin() {
     }
 
     WiFi.onEvent([this](WiFiEvent_t event, WiFiEventInfo_t info) {
-       if (static_cast<system_event_id_t>(event) == SYSTEM_EVENT_STA_DISCONNECTED) {
+       if (event == ARDUINO_EVENT_WIFI_STA_DISCONNECTED) {
             if (state == NetworkState::CONNECTED) {
                 state = NetworkState::CONNECTION_FAILED;
                 if (discovery_) discovery_->onNetworkDisconnected();
@@ -78,11 +78,11 @@ void NetworkManager::begin() {
     setupWebServer();
 }
 
-bool NetworkManager::provisioning() const {
+bool McpNetworkManager::provisioning() const {
     return state == NetworkState::AP_MODE && !credentials.valid;
 }
 
-bool NetworkManager::allow(AsyncWebServerRequest* request, mcp::auth::HttpNeed need) {
+bool McpNetworkManager::allow(AsyncWebServerRequest* request, mcp::auth::HttpNeed need) {
     std::string authz;
     if (request->hasHeader("Authorization")) authz = request->header("Authorization").c_str();
     std::string url = "/";
@@ -101,7 +101,7 @@ bool NetworkManager::allow(AsyncWebServerRequest* request, mcp::auth::HttpNeed n
     return false;
 }
 
-void NetworkManager::setupWebServer() {
+void McpNetworkManager::setupWebServer() {
     using mcp::auth::HttpNeed;
     // /ws pushes network status: a read.  Browsers pass ?token= (no headers
     // on a WebSocket upgrade).  A refused upgrade is not handled (404).
@@ -183,7 +183,7 @@ void NetworkManager::setupWebServer() {
     server.begin();
 }
 
-void NetworkManager::handleRoot(AsyncWebServerRequest *request) {
+void McpNetworkManager::handleRoot(AsyncWebServerRequest *request) {
     if (LittleFS.exists(SETUP_PAGE_PATH)) {
         request->send(LittleFS, SETUP_PAGE_PATH, "text/html");
     } else {
@@ -191,7 +191,7 @@ void NetworkManager::handleRoot(AsyncWebServerRequest *request) {
     }
 }
 
-void NetworkManager::handleSave(AsyncWebServerRequest *request) {
+void McpNetworkManager::handleSave(AsyncWebServerRequest *request) {
     if (!request->hasParam("ssid", true) || !request->hasParam("password", true)) {
         request->send(400, "text/plain", "Missing parameters");
         return;
@@ -209,13 +209,13 @@ void NetworkManager::handleSave(AsyncWebServerRequest *request) {
     request->send(200, "text/plain", "Credentials saved");
 }
 
-void NetworkManager::handleStatus(AsyncWebServerRequest *request) {
+void McpNetworkManager::handleStatus(AsyncWebServerRequest *request) {
     AsyncResponseStream *response = request->beginResponseStream("application/json");
     response->print(getNetworkStatusJson(state, getSSID(), getIPAddress()));
     request->send(response);
 }
 
-void NetworkManager::onWebSocketEvent(AsyncWebSocket* server, 
+void McpNetworkManager::onWebSocketEvent(AsyncWebSocket* server, 
                                     AsyncWebSocketClient* client,
                                     AwsEventType type, 
                                     void* arg, 
@@ -234,12 +234,12 @@ void NetworkManager::onWebSocketEvent(AsyncWebSocket* server,
     }
 }
 
-void NetworkManager::networkTaskCode(void* parameter) {
-    NetworkManager* manager = static_cast<NetworkManager*>(parameter);
+void McpNetworkManager::networkTaskCode(void* parameter) {
+    McpNetworkManager* manager = static_cast<McpNetworkManager*>(parameter);
     manager->networkTask();
 }
 
-void NetworkManager::networkTask() {
+void McpNetworkManager::networkTask() {
     NetworkRequest request;
     TickType_t lastCheck = xTaskGetTickCount();
     
@@ -261,7 +261,7 @@ void NetworkManager::networkTask() {
     }
 }
 
-void NetworkManager::handleRequest(const NetworkRequest& request) {
+void McpNetworkManager::handleRequest(const NetworkRequest& request) {
     switch (request.type) {
         case NetworkRequest::Type::CONNECT:
             connect();
@@ -275,7 +275,7 @@ void NetworkManager::handleRequest(const NetworkRequest& request) {
     }
 }
 
-void NetworkManager::connect() {
+void McpNetworkManager::connect() {
     if (!credentials.valid || connectAttempts >= MAX_CONNECT_ATTEMPTS) {
         startAP();
         return;
@@ -292,7 +292,7 @@ void NetworkManager::connect() {
     queueRequest(NetworkRequest::Type::CHECK_CONNECTION);
 }
 
-void NetworkManager::checkConnection() {
+void McpNetworkManager::checkConnection() {
     if (state == NetworkState::CONNECTING) {
         if (WiFi.status() == WL_CONNECTED) {
             state = NetworkState::CONNECTED;
@@ -313,7 +313,7 @@ void NetworkManager::checkConnection() {
     }
 }
 
-void NetworkManager::startAP() {
+void McpNetworkManager::startAP() {
     state = NetworkState::AP_MODE;
     WiFi.mode(WIFI_AP);
     
@@ -326,14 +326,14 @@ void NetworkManager::startAP() {
     if (discovery_) discovery_->onNetworkConnected(WiFi.softAPIP().toString());
 }
 
-String NetworkManager::generateUniqueSSID() {
+String McpNetworkManager::generateUniqueSSID() {
     uint32_t chipId = (uint32_t)esp_random();
     char ssid[32];
     snprintf(ssid, sizeof(ssid), "ESP32_%08X", chipId);
     return String(ssid);
 }
 
-bool NetworkManager::loadCredentials() {
+bool McpNetworkManager::loadCredentials() {
     preferences.begin("network", true);
     credentials.ssid = preferences.getString("ssid", "");
     credentials.password = preferences.getString("pass", "");
@@ -343,7 +343,7 @@ bool NetworkManager::loadCredentials() {
     return credentials.valid;
 }
 
-void NetworkManager::saveCredentials(const String& ssid, const String& password) {
+void McpNetworkManager::saveCredentials(const String& ssid, const String& password) {
     preferences.begin("network", false);
     preferences.putString("ssid", ssid);
     preferences.putString("pass", password);
@@ -357,7 +357,7 @@ void NetworkManager::saveCredentials(const String& ssid, const String& password)
     queueRequest(NetworkRequest::Type::CONNECT);
 }
 
-void NetworkManager::clearCredentials() {
+void McpNetworkManager::clearCredentials() {
     preferences.begin("network", false);
     preferences.clear();
     preferences.end();
@@ -366,7 +366,7 @@ void NetworkManager::clearCredentials() {
     credentials.password = "";
     credentials.valid = false;
 }
-String NetworkManager::getNetworkStatusJson(NetworkState state, const String& ssid, const String& ip) {
+String McpNetworkManager::getNetworkStatusJson(NetworkState state, const String& ssid, const String& ip) {
     JsonDocument doc; // Ensure you include <ArduinoJson.h>
 
     switch (state) {
@@ -395,36 +395,36 @@ String NetworkManager::getNetworkStatusJson(NetworkState state, const String& ss
 }
 
 
-bool NetworkManager::isConnected() {
+bool McpNetworkManager::isConnected() {
     return state == NetworkState::CONNECTED && WiFi.status() == WL_CONNECTED;
 }
 
-String NetworkManager::getIPAddress() {
+String McpNetworkManager::getIPAddress() {
     return state == NetworkState::AP_MODE ? 
            WiFi.softAPIP().toString() : 
            WiFi.localIP().toString();
 }
 
-String NetworkManager::getSSID() {
+String McpNetworkManager::getSSID() {
     return state == NetworkState::AP_MODE ? 
            apSSID : 
            credentials.ssid;
 }
 
-void NetworkManager::queueRequest(NetworkRequest::Type type, const String &message) {
+void McpNetworkManager::queueRequest(NetworkRequest::Type type, const String &message) {
     if (!requestQueue.push({type, message})) {
         Serial.println("Request queue is full!");
     }
 }
 
-void NetworkManager::handleClient() {
+void McpNetworkManager::handleClient() {
     NetworkRequest request;
     if (requestQueue.pop(request)) {
         handleRequest(request);
     }
 }
 
-void NetworkManager::handleDiscoveryGet(AsyncWebServerRequest *request) {
+void McpNetworkManager::handleDiscoveryGet(AsyncWebServerRequest *request) {
     if (!discovery_) {
         request->send(503, "application/json", "{\"error\":\"Discovery not configured\"}");
         return;
@@ -446,7 +446,7 @@ void NetworkManager::handleDiscoveryGet(AsyncWebServerRequest *request) {
     request->send(response);
 }
 
-void NetworkManager::handleDiscoveryPost(AsyncWebServerRequest *request) {
+void McpNetworkManager::handleDiscoveryPost(AsyncWebServerRequest *request) {
     if (!discovery_) {
         request->send(503, "application/json", "{\"error\":\"Discovery not configured\"}");
         return;
@@ -467,7 +467,7 @@ void NetworkManager::handleDiscoveryPost(AsyncWebServerRequest *request) {
 // /bus-history  POST — update config (form params), persist, reallocate
 // ---------------------------------------------------------------------------
 
-void NetworkManager::handleBusHistoryGet(AsyncWebServerRequest *request) {
+void McpNetworkManager::handleBusHistoryGet(AsyncWebServerRequest *request) {
     if (!busHistory_) {
         request->send(503, "application/json",
                       "{\"error\":\"Bus history not configured\"}");
@@ -479,7 +479,7 @@ void NetworkManager::handleBusHistoryGet(AsyncWebServerRequest *request) {
     request->send(resp);
 }
 
-void NetworkManager::handleBusHistoryPost(AsyncWebServerRequest *request) {
+void McpNetworkManager::handleBusHistoryPost(AsyncWebServerRequest *request) {
     if (!busHistory_) {
         request->send(503, "application/json",
                       "{\"error\":\"Bus history not configured\"}");

@@ -2,7 +2,7 @@
 #include <Arduino.h>
 #include <LittleFS.h>
 #include <Wire.h>
-#include "NetworkManager.h"
+#include "McpNetworkManager.h"
 #include "MCPServer.h"
 #include "SensorManager.h"
 #include "I2CInterface.h"
@@ -10,12 +10,24 @@
 #include "DiscoveryManager.h"
 #include "BusHistory.h"
 #include "OTAManager.h"
+#include "BLEScannerCore.h"   // BLE result types, also used by boards without BLE
+#include "BLEGattCore.h"
+#include "BLESecurityCore.h"
+#if BOARD_HAS_BLE
 #include "BLEScanner.h"
+#endif
 #include "MemoryPlan.h"
 #include "FeatureModel.h"
 #include "AuthPolicy.h"
 #include "McpHttpTransport.h"
 #include "McpTools.h"
+#include "CanBus.h"
+#include "SerialBus.h"
+#include "BoardInfo.h"
+#include "BoardEsp32.h"
+#include "TwaiCanPort.h"
+#include "UartBusPort.h"
+#include "PowerManager.h"
 #if MCP_TLS
 #include "McpTlsServer.h"
 #include "TlsIdentity.h"
@@ -45,6 +57,15 @@
 #define BOARD_BUS_HISTORY_HEAP_CAP 0
 #endif
 
+#ifdef BOARD_ESP32MCP_BOARD
+#include <sdkconfig.h>
+// OBD cranking dips VIN: the brownout detector must reset the chip cleanly
+// (enabled in the Arduino core's prebuilt sdkconfig; never disabled here).
+#if !defined(CONFIG_ESP32S3_BROWNOUT_DET) || !CONFIG_ESP32S3_BROWNOUT_DET
+#error "ESP32MCPBoard needs the brownout detector (CONFIG_ESP32S3_BROWNOUT_DET)"
+#endif
+#endif
+
 // ---------------------------------------------------------------------------
 // Minimal ESP32 I2C implementation (wraps Arduino Wire library)
 // ---------------------------------------------------------------------------
@@ -53,8 +74,28 @@
 class ESP32I2CInterface : public mcp::I2CInterface {
 public:
     bool begin(int sda = -1, int scl = -1, uint32_t freq = 100000) override {
+        sda_ = sda; scl_ = scl; freq_ = freq;
         if (sda >= 0 && scl >= 0) return Wire.begin(sda, scl, freq);
         return Wire.begin();
+    }
+    // Free a bus held by a slave stuck mid-byte (9 SCL clocks + STOP), then
+    // restart the controller.  Runs before every scan.
+    mcp::board::I2CRecovery recoverBus() {
+        mcp::board::I2CRecovery r;
+        if (sda_ < 0 || scl_ < 0) return r;
+        Wire.end();
+        mcp::board::Esp32OpenDrainPins pins;
+        r = mcp::board::recoverI2CBus(pins, sda_, scl_);
+        Wire.begin(sda_, scl_, freq_);
+        return r;
+    }
+    // Stop the controller and float both lines (no internal pull-ups), so
+    // nothing back-powers devices on a switched-off Qwiic rail.
+    void releaseLines() {
+        if (sda_ < 0 || scl_ < 0) return;
+        Wire.end();
+        pinMode(sda_, INPUT);
+        pinMode(scl_, INPUT);
     }
     bool devicePresent(uint8_t address) override {
         Wire.beginTransmission(address);
@@ -114,6 +155,9 @@ public:
         return n;
     }
     void delayMs(uint32_t ms) override { delay(ms); }
+private:
+    int sda_ = -1, scl_ = -1;
+    uint32_t freq_ = 100000;
 };
 
 using namespace mcp;
@@ -143,7 +187,7 @@ makeDiscoverySensors(const std::vector<mcp::I2CDevice>& devs) {
 }
 
 // Global instances
-NetworkManager    networkManager;
+McpNetworkManager    networkManager;
 MCPServer         mcpServer;
 ESP32I2CInterface i2cBus;
 SensorManager*    sensorManager = nullptr;
@@ -165,6 +209,32 @@ mcp::BLEScanner   bleScanner;
 mcp::features::FeatureRegistry featureRegistry;
 mcp::mem::MemoryPlan           memoryPlan;
 static const char* const FEATURES_URI = "device://features";
+
+// --- Buses (M0) and ESP32MCPBoard support (M1) ---
+// One task per bus owns its driver; MCP handlers only queue configuration,
+// read status and capture live traffic (see CanBus.h / SerialBus.h).
+#ifdef BOARD_PIN_CAN_STB
+#define BUS_CAN_STB_PIN BOARD_PIN_CAN_STB
+#else
+#define BUS_CAN_STB_PIN -1
+#endif
+#if BOARD_HAS_CAN
+mcp::TwaiCanPort      twaiPort(BOARD_CAN_TX, BOARD_CAN_RX, BUS_CAN_STB_PIN);
+mcp::can::CanBus      canBus(twaiPort, [] { return static_cast<uint32_t>(millis()); });
+#endif
+#ifdef BOARD_PIN_UART1_DE
+mcp::UartBusPort      uart1Port(Serial1, 1, BOARD_UART1_RX, BOARD_UART1_TX, BOARD_PIN_UART1_DE);
+#else
+mcp::UartBusPort      uart1Port(Serial1, 1, BOARD_UART1_RX, BOARD_UART1_TX);
+#endif
+mcp::serial::SerialBus serialBus(uart1Port);
+static const char* const BUSES_NVS_NAMESPACE = "buses";
+static constexpr uint32_t BUS_READ_MAX_MS = 5000;
+#ifdef BOARD_ESP32MCP_BOARD
+mcp::board::Esp32BoardHal boardHal;
+mcp::board::Board         mcpBoard(boardHal);
+#endif
+mcp::PowerManager powerMgr;
 
 #if !BOARD_HAS_BLE
 static const char* const BLE_UNAVAILABLE_REASON =
@@ -395,7 +465,10 @@ static void pushBleNotifications() {
 TaskHandle_t mcpTaskHandle = nullptr;
 
 // MCP task function — also drives the periodic UDP broadcast.
-static void fillFeatures(JsonObject root) {
+// live = the system/features method: adds counters and measurements that
+// change all the time.  The polled device://features resource leaves them out
+// so it is only re-published on real state changes.
+static void fillFeatures(JsonObject root, bool live) {
     featureRegistry.toJson(root);
     JsonObject mp = root["memoryPlan"].to<JsonObject>();
     mp["mode"]              = mcp::mem::modeName(memoryPlan.mode);
@@ -405,12 +478,52 @@ static void fillFeatures(JsonObject root) {
     mp["bleCaptureBytes"]   = memoryPlan.bleCaptureBytes;
     mp["bleValueBytes"]     = memoryPlan.bleValueBytes;
     mp["bleValueBudget"]    = memoryPlan.bleValueBudget;
-    root["board"] = BOARD_NAME;
+
+    JsonObject b = root["board"].to<JsonObject>();
+    b["name"] = BOARD_NAME;
+#ifdef BOARD_ESP32MCP_BOARD
+    {
+        const auto& caps = mcpBoard.capabilities();
+        const bool termOn = mcpBoard.terminationOn();
+        const bool txOn   = mcpBoard.txEnableSwitchOn();
+        b["variant"]     = mcp::board::variantName(mcpBoard.variant());
+        b["strapMv"]     = mcpBoard.strapMv();
+        if (live) b["vin"] = std::round(mcpBoard.lastVin() * 100.0f) / 100.0f;
+        b["termination"] = termOn;
+        b["txEnable"]    = txOn;
+        b["qwiicPower"]  = mcpBoard.qwiicPower();
+        JsonObject c = b["capabilities"].to<JsonObject>();
+        c["can"]        = caps.can;
+        c["rs485"]      = caps.rs485;
+        c["opto0183"]   = caps.opto0183;
+        c["talker0183"] = caps.talker0183;
+        c["ttl"]        = caps.ttl;
+        c["kline"]      = caps.kline;
+        c["wake"]       = caps.wake;
+        c["uart1"]      = caps.uart1;
+        c["uart2"]      = caps.uart2;
+        c["defaultCanBitrate"] = caps.defaultCanBitrate;
+        c["termination"] = mcp::board::termExpectName(caps.termination);
+        const auto cs = canBus.status();
+        const uint32_t ec = live ? std::max(cs.driver.txErrors, cs.driver.rxErrors) : 0;
+        const auto warns = mcpBoard.warnings(termOn, txOn, ec, cs.busOff());
+        if (!warns.empty()) {
+            JsonArray w = b["warnings"].to<JsonArray>();
+            for (const auto& s : warns) w.add(s);
+        }
+    }
+#endif
+    JsonObject buses = root["buses"].to<JsonObject>();
+#if BOARD_HAS_CAN
+    canBus.status().toJson(buses["can"].to<JsonObject>(), live);
+#endif
+    serialBus.status().toJson(buses["serial"].to<JsonObject>(), live);
+    powerMgr.featuresJson(root["power"].to<JsonObject>());
 }
 
 static std::string featuresJson() {
     JsonDocument doc;
-    fillFeatures(doc.to<JsonObject>());
+    fillFeatures(doc.to<JsonObject>(), false);
     std::string out; serializeJson(doc, out); return out;
 }
 
@@ -524,9 +637,397 @@ static std::string buildServicesResponse(uint32_t id,
     std::string out; serializeJson(doc, out); return out;
 }
 
+// ---------------------------------------------------------------------------
+// Buses (M0) and ESP32MCPBoard support (M1)
+// ---------------------------------------------------------------------------
+static std::string rpcResult(uint32_t id, const std::string& resultJson) {
+    std::string out = "{\"jsonrpc\":\"2.0\",\"id\":";
+    out += std::to_string(id);
+    out += ",\"result\":";
+    out += resultJson;
+    out += "}";
+    return out;
+}
+
+static std::string rpcInvalidParams(uint32_t id, const char* msg) {
+    JsonDocument doc;
+    doc["jsonrpc"] = "2.0";
+    doc["id"] = id;
+    doc["error"]["code"] = -32602;
+    doc["error"]["message"] = msg;
+    std::string out; serializeJson(doc, out); return out;
+}
+
+static std::string captureBusyError(uint32_t id, const char* feature) {
+    mcp::features::Decision d;
+    d.kind = mcp::features::Decision::Kind::Busy;
+    d.feature = feature;
+    d.blockedBy = feature;
+    d.state = "capturing";
+    d.retryAfterMs = BUS_READ_MAX_MS;
+    return mcp::features::busyError(id, d);
+}
+
+// Append ,"bus":{status} to a JSON object string produced by toJson().
+template <typename StatusT>
+static std::string withBusStatus(std::string obj, const StatusT& st) {
+    JsonDocument doc;
+    st.toJson(doc.to<JsonObject>(), true);
+    std::string s; serializeJson(doc, s);
+    if (!obj.empty() && obj.back() == '}') {
+        obj.pop_back();
+        obj += ",\"bus\":";
+        obj += s;
+        obj += "}";
+    }
+    return obj;
+}
+
+#ifdef BOARD_ESP32MCP_BOARD
+// Pins to a defined state before anything else touches them.  The board's
+// pull-ups / pull-downs already hold these through reset; this keeps them there.
+static void boardInit() {
+    pinMode(BOARD_PIN_WAKE_N, INPUT);        // OBD wake comparator (push-pull); unconnected elsewhere
+    pinMode(BOARD_PIN_TXEN_SENSE, INPUT);    // external pull-up, SW3 pole 2 grounds it
+    pinMode(BOARD_PIN_TERM_SENSE, INPUT);    // external pull-up, SW3 pole 4 grounds it
+    pinMode(BOARD_PIN_VSENSE_EN, OUTPUT);
+    digitalWrite(BOARD_PIN_VSENSE_EN, LOW);  // VIN divider off (no battery drain)
+    pinMode(BOARD_PIN_UART1_DE, OUTPUT);
+    digitalWrite(BOARD_PIN_UART1_DE, LOW);   // RS-485/422 driver off: receive only
+    pinMode(BOARD_PIN_LED_CAN, OUTPUT);
+    digitalWrite(BOARD_PIN_LED_CAN, LOW);
+    pinMode(BOARD_PIN_LED_SER, OUTPUT);
+    digitalWrite(BOARD_PIN_LED_SER, LOW);
+    // CAN_STB stays HIGH (pull-up, standby) until TwaiCanPort::start drives it LOW.
+
+    mcpBoard.detect();   // waits until the high-impedance strap has settled
+    Serial.printf("[board] ESP32MCPBoard variant=%s (ID strap %u mV)\n",
+                  mcp::board::variantName(mcpBoard.variant()), (unsigned)mcpBoard.strapMv());
+    if (mcpBoard.variant() == mcp::board::Variant::Unknown) {
+        Serial.println("[board] unknown ID strap: safe defaults (CAN listen-only, UART1 receive only)");
+    }
+    const float vin = mcpBoard.sampleVin();
+    if (mcpBoard.capabilities().wake) {
+        // Poll-timer wake with the engine still off: back to sleep before
+        // anything power-hungry starts.  Does not return in that case.
+        mcp::PowerManager::timerWakeRecheck(BOARD_PIN_WAKE_N, BOARD_CAN_RX, vin,
+                                            digitalRead(BOARD_PIN_WAKE_N) == LOW);
+    }
+    Serial.printf("[board] TX-EN %s, termination %s, VIN %.2f V\n",
+                  mcpBoard.txEnableSwitchOn() ? "ON" : "off", mcpBoard.terminationOn() ? "ON" : "off",
+                  vin);
+    // Qwiic power on: it also feeds the I2C pull-ups, needed for the boot scan.
+    mcpBoard.setQwiicPower(true);
+    delay(20);
+}
+#endif
+
+// Configuration persisted in NVS "buses".  CAN listen-only is never
+// persisted: every boot starts listen-only.
+static void startBuses() {
+    Preferences prefs;
+    prefs.begin(BUSES_NVS_NAMESPACE, /*readOnly=*/true);
+#if BOARD_HAS_CAN
+    uint32_t defaultBitrate = 250000;
+#ifdef BOARD_ESP32MCP_BOARD
+    defaultBitrate = mcpBoard.capabilities().defaultCanBitrate;
+#endif
+    // can_br: a fixed bitrate, or 0 = detect by listening (the default when nothing is stored).
+    mcp::can::Config cc;
+    const uint32_t stored = prefs.getUInt("can_br", 0);
+    cc.autoBitrate = !mcp::can::validBitrate(stored);
+    cc.bitrate = cc.autoBitrate ? defaultBitrate : stored;
+    cc.listenOnly = true;
+    canBus.requestConfig(cc);
+#endif
+    mcp::serial::Config sc;
+    sc.baud = prefs.getUInt("ser_baud", 4800);
+    if (!mcp::serial::validBaud(sc.baud)) sc.baud = 4800;
+    sc.invertRx = prefs.getBool("ser_inv_rx", false);
+    sc.invertTx = prefs.getBool("ser_inv_tx", false);
+    prefs.end();
+    serialBus.requestConfig(sc);
+
+#if BOARD_HAS_CAN
+    canBus.setSink([](const mcp::CANFrame& f) { mcp::can::pushToHistory(BUS_HISTORY, f); });
+#ifdef BOARD_ESP32MCP_BOARD
+    // While TX-EN (SW3 pole 2) reads open the controller is held listen-only.
+    canBus.setTxGate([] { return mcpBoard.txEnableSwitchOn(); });
+#endif
+    xTaskCreatePinnedToCore([](void*) {
+        for (;;) canBus.service(100);
+    }, "CANTask", 4096, nullptr, 2, nullptr, 1);
+#endif
+    serialBus.setSink([](const std::string& line) { BUS_HISTORY.pushNMEA(line); });
+#ifdef BOARD_ESP32MCP_BOARD
+    serialBus.setAvailable(mcpBoard.capabilities().uart1);
+    // Lab RS-485: receiver always on, so a half-duplex transmit echoes back.
+    uart1Port.setDropEcho(mcpBoard.capabilities().rs485);
+#endif
+    xTaskCreatePinnedToCore([](void*) {
+        for (;;) {
+            serialBus.service();
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+    }, "SerialBusTask", 4096, nullptr, 1, nullptr, 1);
+}
+
+static void registerBusHandlers() {
+#if BOARD_HAS_CAN
+    // buses/can/read — live frames for durationMs (max 5 s), raw or parsed.
+    mcpServer.registerMethodHandler("buses/can/read",
+        [](uint8_t, uint32_t id, const JsonObject& p) -> std::string {
+            uint32_t dur = p["durationMs"] | 1000u;
+            if (dur > BUS_READ_MAX_MS) dur = BUS_READ_MAX_MS;
+            const std::string mode = p["mode"] | "parsed";
+            if (mode != "parsed" && mode != "raw") return rpcInvalidParams(id, "mode must be parsed or raw");
+            const uint32_t maxFrames = p["maxFrames"] | 200u;
+            const auto cst = canBus.status();
+            if (!cst.running) {
+                return mcp::features::notReadyError(id, "bus.can", "CAN controller is not running",
+                                                    "buses/can/config");
+            }
+            if (cst.detect == mcp::can::Detect::Probing) {
+                mcp::features::Decision d;
+                d.kind = mcp::features::Decision::Kind::Busy;
+                d.feature = "bus.can.read";
+                d.blockedBy = "bus.can";
+                d.state = "detectingBitrate";
+                d.retryAfterMs = cst.probeTotalLeftMs;
+                return mcp::features::busyError(id, d);
+            }
+            if (cst.detect == mcp::can::Detect::Failed) {
+                return mcp::features::notReadyError(id, "bus.can",
+                    "CAN bitrate not detected: no valid traffic at 250, 500 or 1000 kbit/s. The bus may be "
+                    "idle (ignition off, or a gateway that answers only requests). Set the rate with "
+                    "buses/can/config {\"bitrate\": 500000}", "buses/can/config");
+            }
+            if (!canBus.beginCapture(maxFrames)) return captureBusyError(id, "bus.can.read");
+            vTaskDelay(pdMS_TO_TICKS(dur));
+            const auto frames = canBus.endCapture();
+            const auto pm = mode == "raw" ? mcp::ParseMode::RAW : mcp::ParseMode::PARSED;
+            return rpcResult(id, withBusStatus(mcp::can::framesToResult(frames, pm, dur).toJson(pm),
+                                               canBus.status()));
+        });
+
+    // buses/can/config — bitrate (persisted) and listen-only (never persisted).
+    mcpServer.registerMethodHandler("buses/can/config",
+        [](uint8_t, uint32_t id, const JsonObject& p) -> std::string {
+            mcp::can::Config cfg = canBus.config();
+            if (p["bitrate"].is<const char*>()) {
+                if (std::string(p["bitrate"].as<const char*>()) != "auto") {
+                    return rpcInvalidParams(id, "bitrate must be \"auto\", 125000, 250000, 500000 or 1000000");
+                }
+                cfg.autoBitrate = true;
+            } else if (!p["bitrate"].isNull()) {
+                cfg.autoBitrate = false;
+                cfg.bitrate = p["bitrate"].as<uint32_t>();
+            }
+            if (!p["listenOnly"].isNull()) cfg.listenOnly = p["listenOnly"].as<bool>();
+            if (!canBus.requestConfig(cfg)) {
+                return rpcInvalidParams(id, "bitrate must be \"auto\", 125000, 250000, 500000 or 1000000");
+            }
+            Preferences prefs;
+            prefs.begin(BUSES_NVS_NAMESPACE, false);
+            prefs.putUInt("can_br", cfg.autoBitrate ? 0u : cfg.bitrate);
+            prefs.end();
+            vTaskDelay(pdMS_TO_TICKS(250));   // let the CAN task apply it
+            JsonDocument doc;
+            canBus.status().toJson(doc.to<JsonObject>(), true);
+            std::string s; serializeJson(doc, s);
+            return rpcResult(id, s);
+        });
+
+    // buses/can/send — one frame.  Structured errors: txDisabledByHardware,
+    // listenOnly, busOff, notRunning, txFailed (see README).
+    mcpServer.registerMethodHandler("buses/can/send",
+        [](uint8_t, uint32_t id, const JsonObject& p) -> std::string {
+            if (!p["id"].is<uint32_t>()) return rpcInvalidParams(id, "id (integer) is required");
+            mcp::CANFrameRaw f{};
+            f.id = p["id"].as<uint32_t>();
+            f.extended = p["extended"].isNull() ? f.id > 0x7FF : p["extended"].as<bool>();
+            f.rtr = p["rtr"] | false;
+            uint8_t len = 0;
+            const char* hex = p["data"] | "";
+            if (!mcp::can::parseHexPayload(hex, f.data, len)) {
+                return rpcInvalidParams(id, "data must be up to 8 bytes of hex");
+            }
+            f.dlc = len;
+            const auto err = canBus.send(f);
+            if (err != mcp::can::SendError::None) {
+                return mcp::can::sendErrorJson(id, err, canBus.status().nextRecoveryMs);
+            }
+            return rpcResult(id, "{\"sent\":true}");
+        });
+#else
+    mcpServer.registerUnavailableNamespace("buses/can/", "bus.can", "no CAN controller on this board");
+#endif
+
+    // buses/serial/read — live lines from UART1 for durationMs (max 5 s).
+    mcpServer.registerMethodHandler("buses/serial/read",
+        [](uint8_t, uint32_t id, const JsonObject& p) -> std::string {
+            uint32_t dur = p["durationMs"] | 1000u;
+            if (dur > BUS_READ_MAX_MS) dur = BUS_READ_MAX_MS;
+            const std::string mode = p["mode"] | "parsed";
+            if (mode != "parsed" && mode != "raw") return rpcInvalidParams(id, "mode must be parsed or raw");
+            const uint32_t maxLines = p["maxLines"] | 100u;
+            if (!serialBus.status().available) {
+                return mcp::features::unavailableError(id, "bus.serial",
+                                                       "UART1 is not connected on this board variant");
+            }
+            if (!serialBus.beginCapture(maxLines)) return captureBusyError(id, "bus.serial.read");
+            vTaskDelay(pdMS_TO_TICKS(dur));
+            const auto lines = serialBus.endCapture();
+            const auto pm = mode == "raw" ? mcp::ParseMode::RAW : mcp::ParseMode::PARSED;
+            return rpcResult(id, withBusStatus(mcp::serial::linesToResult(lines, pm, dur).toJson(pm),
+                                               serialBus.status()));
+        });
+
+    // buses/serial/config — baud and RX / TX inversion (persisted).
+    mcpServer.registerMethodHandler("buses/serial/config",
+        [](uint8_t, uint32_t id, const JsonObject& p) -> std::string {
+            mcp::serial::Config cfg = serialBus.config();
+            if (!p["baud"].isNull()) cfg.baud = p["baud"].as<uint32_t>();
+            if (!p["invertRx"].isNull()) cfg.invertRx = p["invertRx"].as<bool>();
+            if (!p["invertTx"].isNull()) cfg.invertTx = p["invertTx"].as<bool>();
+            if (!serialBus.requestConfig(cfg)) return rpcInvalidParams(id, "baud must be 1200..921600");
+            Preferences prefs;
+            prefs.begin(BUSES_NVS_NAMESPACE, false);
+            prefs.putUInt("ser_baud", cfg.baud);
+            prefs.putBool("ser_inv_rx", cfg.invertRx);
+            prefs.putBool("ser_inv_tx", cfg.invertTx);
+            prefs.end();
+            vTaskDelay(pdMS_TO_TICKS(50));
+            JsonDocument doc;
+            serialBus.status().toJson(doc.to<JsonObject>(), true);
+            std::string s; serializeJson(doc, s);
+            return rpcResult(id, s);
+        });
+
+#ifdef BOARD_ESP32MCP_BOARD
+    // qwiic/power — on, off or cycle the switched Qwiic 3V3 rail (which also
+    // feeds the I2C pull-ups).  Sensors need sensors/i2c/scan afterwards.
+    mcpServer.registerMethodHandler("qwiic/power",
+        [](uint8_t, uint32_t id, const JsonObject& p) -> std::string {
+            const std::string action = p["action"] | "cycle";
+            uint32_t offMs = p["offMs"] | 200u;
+            if (offMs < 10) offMs = 10;
+            if (offMs > 5000) offMs = 5000;
+            if (action != "on" && action != "off" && action != "cycle") {
+                return rpcInvalidParams(id, "action must be on, off or cycle");
+            }
+            JsonDocument doc;
+            JsonObject r = doc.to<JsonObject>();
+            if (action == "off" || action == "cycle") {
+                i2cBus.releaseLines();
+                mcpBoard.setQwiicPower(false);
+            }
+            if (action == "cycle") delay(offMs);
+            if (action == "on" || action == "cycle") {
+                mcpBoard.setQwiicPower(true);
+                delay(20);
+                const auto rec = i2cBus.recoverBus();
+                JsonObject ro = r["recovery"].to<JsonObject>();
+                ro["sdaStuckBefore"] = rec.sdaStuckBefore;
+                ro["sclStuck"] = rec.sclStuck;
+                ro["busFree"] = rec.busFree;
+                r["next"] = "sensors/i2c/scan";
+            }
+            r["qwiicPower"] = mcpBoard.qwiicPower();
+            std::string s; serializeJson(doc, s);
+            return rpcResult(id, s);
+        });
+#else
+    mcpServer.registerUnavailableNamespace("qwiic/", "qwiic.power",
+                                           "no switched Qwiic power on this board");
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Power management (PowerManager / PowerPolicy)
+// ---------------------------------------------------------------------------
+static void powerBegin() {
+    mcp::PowerManager::Hooks h;
+    bool comparator = false;
+    int wakePin = -1, canRxPin = -1;
+#ifdef BOARD_ESP32MCP_BOARD
+    h.vin = [](float& v) { v = mcpBoard.lastVin(); return true; };   // sampled at boot, then every 5 s
+    comparator = mcpBoard.capabilities().wake;
+    if (comparator) {
+        wakePin = BOARD_PIN_WAKE_N;
+        canRxPin = BOARD_CAN_RX;
+        h.wakePinLow = [] { return digitalRead(BOARD_PIN_WAKE_N) == LOW; };
+    }
+#endif
+#if BOARD_HAS_CAN
+    h.lastCanRxMs = [] { return canBus.lastRxMs(); };
+#endif
+    h.lastClientMs  = [] { return mcpServer.lastMessageMs(); };
+    h.serialRunning = [] { return serialBus.status().running; };
+    h.beforeSleep = [] {
+#if BOARD_HAS_CAN
+        const auto cs = canBus.status();
+        if (cs.detect == mcp::can::Detect::Detected) powerMgr.setCanBitrateHint(cs.activeBitrate);
+#endif
+#ifdef BOARD_ESP32MCP_BOARD
+        rgbLedWrite(BOARD_LED_PIN, 0, 0, 0);   // a WS2812 keeps its last colour while powered
+        digitalWrite(BOARD_PIN_LED_CAN, LOW);
+        digitalWrite(BOARD_PIN_LED_SER, LOW);
+        mcpBoard.setQwiicPower(false);
+#endif
+    };
+    powerMgr.begin(comparator, wakePin, canRxPin, h);
+#if BOARD_HAS_CAN
+    if (powerMgr.canBitrateHint()) canBus.setProbeFirst(powerMgr.canBitrateHint());
+#endif
+}
+
+static void registerPowerHandlers() {
+    // power/status — runtime mode, CPU frequency, light-sleep blockers, VIN,
+    // deep-sleep state and timers, wake cause.
+    mcpServer.registerMethodHandler("power/status",
+        [](uint8_t, uint32_t id, const JsonObject&) -> std::string {
+            JsonDocument doc;
+            powerMgr.statusJson(doc.to<JsonObject>());
+            std::string s; serializeJson(doc, s);
+            return rpcResult(id, s);
+        });
+
+    // power/config — persisted; returns the new status.
+    mcpServer.registerMethodHandler("power/config",
+        [](uint8_t, uint32_t id, const JsonObject& p) -> std::string {
+            mcp::power::Config c = powerMgr.config();
+            if (!p["mode"].isNull() && !mcp::power::parseMode(p["mode"] | "", c.mode)) {
+                return rpcInvalidParams(id, "mode must be performance, balanced or low");
+            }
+            if (!p["sleep"].isNull()) {
+                const std::string s = p["sleep"] | "";
+                if (s != "auto" && s != "never") return rpcInvalidParams(id, "sleep must be auto or never");
+                c.sleep = s == "auto" ? mcp::power::SleepPolicy::Auto : mcp::power::SleepPolicy::Never;
+            }
+            if (!p["chargingVin"].isNull())       c.chargingVin       = p["chargingVin"].as<float>();
+            if (!p["lowBatteryVin"].isNull())     c.lowBatteryVin     = p["lowBatteryVin"].as<float>();
+            if (!p["idleBeforeSleepMs"].isNull()) c.idleBeforeSleepMs = p["idleBeforeSleepMs"].as<uint32_t>();
+            if (!p["wakeGraceMs"].isNull())       c.wakeGraceMs       = p["wakeGraceMs"].as<uint32_t>();
+            if (!p["canQuietMs"].isNull())        c.canQuietMs        = p["canQuietMs"].as<uint32_t>();
+            if (!p["clientQuietMs"].isNull())     c.clientQuietMs     = p["clientQuietMs"].as<uint32_t>();
+            if (!p["lowBatteryHoldMs"].isNull())  c.lowBatteryHoldMs  = p["lowBatteryHoldMs"].as<uint32_t>();
+            if (!p["pollMs"].isNull())            c.pollMs            = p["pollMs"].as<uint32_t>();
+            if (!p["maxQuietCanWakes"].isNull())  c.maxQuietCanWakes  = p["maxQuietCanWakes"].as<uint8_t>();
+            powerMgr.setConfig(c);   // clamped to safe ranges
+            JsonDocument doc;
+            powerMgr.statusJson(doc.to<JsonObject>());
+            std::string s; serializeJson(doc, s);
+            return rpcResult(id, s);
+        });
+}
+
 void setup() {
     Serial.begin(115200);
     Serial.println("Starting up...");
+#ifdef BOARD_ESP32MCP_BOARD
+    boardInit();
+#endif
 #if MCP_TLS
     // TLS sessions need ~40 KB of buffers each: keep them out of the
     // internal heap (issue #23).  Before anything uses mbedTLS.
@@ -572,7 +1073,7 @@ void setup() {
     // Wire the announce callback so that a config change re-advertises
     // capabilities to LAN clients immediately.
     BUS_HISTORY.setAnnounceCb([&]() { discoveryManager.announceCapabilityChange(); });
-    // Give NetworkManager access for the /bus-history HTTP endpoints.
+    // Give McpNetworkManager access for the /bus-history HTTP endpoints.
     networkManager.setBusHistory(&BUS_HISTORY);
     // Give DiscoveryManager a way to embed history info in capability beacons.
     discoveryManager.setHistoryInfoCb([]() -> std::string {
@@ -631,6 +1132,14 @@ void setup() {
             out += tmp; out += ",\"result\":"; out += cfgJson; out += "}";
             return out;
         });
+
+    // Power management before the buses: it reads the wake cause and gives the
+    // CAN bitrate detection the rate it found before a deep sleep.
+    powerBegin();
+    // Bus tasks feed the history ring buffers allocated above.
+    startBuses();
+    registerBusHandlers();
+    registerPowerHandlers();
 
     // Initialize OTA manager — loads password from NVS, registers /ota/* routes.
     otaManager.begin();
@@ -714,6 +1223,7 @@ void setup() {
 
     // Initialize I2C and scan for sensors
     i2cBus.begin(BOARD_I2C_SDA, BOARD_I2C_SCL, BOARD_I2C_FREQ);
+    i2cBus.recoverBus();
     sensorManager = new SensorManager(i2cBus);
     auto devices = sensorManager->scanBus();
     Serial.printf("Found %d I2C device(s)\n", (int)devices.size());
@@ -726,7 +1236,14 @@ void setup() {
 
     // Register sensor MCP method handlers
     mcpServer.registerMethodHandler("sensors/i2c/scan",
-        [](uint8_t /*cid*/, uint32_t id, const JsonObject& /*p*/) {
+        [](uint8_t /*cid*/, uint32_t id, const JsonObject& /*p*/) -> std::string {
+#ifdef BOARD_ESP32MCP_BOARD
+            if (!mcpBoard.qwiicPower()) {
+                return mcp::features::notReadyError(id, "sensors.i2c",
+                    "Qwiic power is off (it also powers the I2C pull-ups)", "qwiic/power");
+            }
+#endif
+            i2cBus.recoverBus();   // a slave stuck mid-byte would hide every device
             auto response = sensorManager->buildScanResponse(id);
             // Re-advertise sensors whenever a client triggers a bus scan so the
             // discovery broadcast reflects any newly attached devices.
@@ -934,11 +1451,49 @@ void setup() {
 
         Feature can;
         can.id = "bus.can";
+        can.resolve = "buses/can/config";
 #if !BOARD_HAS_CAN
         can.available = false;
         can.unavailableReason = "no CAN controller on this board";
+#else
+        can.status = []() {
+            Status st;
+            const auto cs = canBus.status();
+            st.active = cs.running;
+            if (cs.running) {
+                if (cs.detect == mcp::can::Detect::Probing) {
+                    st.detail = "detecting bitrate (trying " + std::to_string(cs.probeBitrate / 1000) + " kbit/s)";
+                } else if (cs.detect == mcp::can::Detect::Failed) {
+                    st.detail = "bitrate not detected; set it with buses/can/config";
+                } else {
+                    st.detail = std::string(mcp::can::modeName(cs.mode)) + " " +
+                                std::to_string(cs.activeBitrate / 1000) + " kbit/s" +
+                                (cs.detect == mcp::can::Detect::Detected ? " (detected), " : ", ") +
+                                cs.errorState();
+                }
+            }
+            return st;
+        };
 #endif
         featureRegistry.add(can);
+
+        Feature ser;
+        ser.id = "bus.serial";
+        ser.resolve = "buses/serial/config";
+#ifdef BOARD_ESP32MCP_BOARD
+        if (!mcpBoard.capabilities().uart1) {
+            ser.available = false;
+            ser.unavailableReason = "UART1 is not connected on this board variant";
+        }
+#endif
+        ser.status = []() {
+            Status st;
+            const auto ss = serialBus.status();
+            st.active = ss.running;
+            if (ss.running) st.detail = std::to_string(ss.config.baud) + " baud";
+            return st;
+        };
+        featureRegistry.add(ser);
     }
 
     // A disconnecting client releases what it started (stops its scan, drops
@@ -959,7 +1514,7 @@ void setup() {
             JsonDocument doc;
             doc["jsonrpc"] = "2.0";
             doc["id"] = id;
-            fillFeatures(doc["result"].to<JsonObject>());
+            fillFeatures(doc["result"].to<JsonObject>(), true);
             std::string out; serializeJson(doc, out); return out;
         });
     refreshFeaturesResource(true);
@@ -1706,6 +2261,20 @@ void loop() {
         } else if (line.length() < 128) {
             line += c;
         }
+    }
+#ifdef BOARD_ESP32MCP_BOARD
+    // VIN: divider on for ~5 ms per sample, so sample here (not on the MCP task).
+    static uint32_t lastVin = 0;
+    if (millis() - lastVin >= 5000) {
+        lastVin = millis();
+        mcpBoard.sampleVin();
+    }
+#endif
+    // Light-sleep locks, the deep-sleep policy; may not return (deep sleep).
+    static uint32_t lastPower = 0;
+    if (millis() - lastPower >= 1000) {
+        lastPower = millis();
+        powerMgr.service();
     }
     delay(20);
 }

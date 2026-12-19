@@ -106,13 +106,16 @@ static const char* const kReadOnlyMethods[] = {
     "resources/templates/list",
     // tools/call is re-checked against the wrapped method (MCPServer).
     "tools/list", "tools/call",
-    "system/features",
+    "system/features", "power/status",
     // sensors/i2c/scan is NOT here: re-probing writes init commands to the
     // devices on the bus.
     "sensors/read",
     "metrics/list", "metrics/get", "metrics/history",
     "logs/query",
     "bus/history/read", "bus/history/config/get",
+    // Live bus reads only listen; buses/*/config, buses/can/send and
+    // qwiic/power change state and need full control.
+    "buses/can/read", "buses/serial/read",
     // Only BLE calls that leave shared state alone.  ble/scan starts the
     // shared scanner, ble/scan/stop, ble/scan/results and ble/scan/payloads
     // stop it, and ble/connect, ble/services/*, ble/disconnect talk to

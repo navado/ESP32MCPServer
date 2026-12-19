@@ -1,6 +1,6 @@
 // main_nrf.cpp — Entry point for nRF52840 builds (sensor-only, no WiFi).
 //
-// WiFi-dependent subsystems (NetworkManager, MCPServer, DiscoveryManager) are
+// WiFi-dependent subsystems (McpNetworkManager, MCPServer, DiscoveryManager) are
 // excluded from nRF builds via build_src_filter in platformio.ini.  This file
 // replaces main.cpp and provides a minimal setup that:
 //   • initialises the I2C bus using BOARD_I2C_SDA / SCL from board_config.h

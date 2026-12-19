@@ -32,6 +32,8 @@ static const char* const MCP_METHODS[] = {
     "bus/history/read",
     "bus/history/config/get",
     "bus/history/config/set",
+    "buses/can/read", "buses/serial/read",
+    "power/status", "power/config",
 };
 static constexpr size_t MCP_METHODS_COUNT =
     sizeof(MCP_METHODS) / sizeof(MCP_METHODS[0]);

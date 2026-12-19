@@ -6,6 +6,7 @@
 // Usage — add exactly one of the following to the relevant [env] in
 // platformio.ini (already done; shown here for reference only):
 //
+//   -D BOARD_ESP32MCP_BOARD         ESP32MCPBoard (lab / marine / obd, runtime strap)
 //   -D BOARD_ESP32_S3_DEVKITC1      ESP32-S3-DevKitC-1 (default)
 //   -D BOARD_ESP32_DEVKITC          ESP32 DevKitC V4
 //   -D BOARD_ESP32_C3_DEVKITM1      ESP32-C3-DevKitM-1
@@ -22,7 +23,11 @@
 //   BOARD_CAN_TX, BOARD_CAN_RX  (ESP32 only)
 //   BOARD_SERIAL_BAUD, BOARD_MCP_PORT, BOARD_HTTP_PORT
 
-#if defined(BOARD_ESP32_S3_DEVKITC1)
+// ESP32MCPBoard first: its env extends the DevKitC-1 N16R8 env.  The header is
+// generated from the circuit (ESP32MCPBoard/hardware/gen/fwheader.py).
+#if defined(BOARD_ESP32MCP_BOARD)
+#  include "boards/board_esp32mcp_board.h"
+#elif defined(BOARD_ESP32_S3_DEVKITC1)
 #  include "boards/board_esp32_s3_devkitc1.h"
 #elif defined(BOARD_ESP32_DEVKITC)
 #  include "boards/board_esp32_devkitc.h"

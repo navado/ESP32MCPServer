@@ -1,5 +1,5 @@
 #include <unity.h>
-#include "NetworkManager.h"
+#include "McpNetworkManager.h"
 #include "mock_wifi.h"  // minimal stub, real WiFi types come from test/stubs/WiFi.h
 
 void setUp(void) {}
@@ -7,7 +7,7 @@ void tearDown(void) {}
 
 // Test that a freshly-constructed manager is not connected.
 void test_network_manager_init() {
-    NetworkManager manager;
+    McpNetworkManager manager;
     TEST_ASSERT_FALSE(manager.isConnected());
     TEST_ASSERT_EQUAL_STRING("", manager.getSSID().c_str());
 }
@@ -15,7 +15,7 @@ void test_network_manager_init() {
 // Test AP mode: begin() with no saved credentials should queue START_AP;
 // calling handleClient() processes it and moves the manager to AP_MODE.
 void test_network_manager_ap_mode() {
-    NetworkManager manager;
+    McpNetworkManager manager;
     manager.begin();         // queues START_AP (no stored credentials)
     manager.handleClient();  // processes START_AP -> state = AP_MODE
 
@@ -26,7 +26,7 @@ void test_network_manager_ap_mode() {
 
 // Test that saving credentials stores the SSID and queues a connect attempt.
 void test_network_manager_save_credentials() {
-    NetworkManager manager;
+    McpNetworkManager manager;
     manager.saveCredentials("TestSSID", "TestPassword");
     // saveCredentials queues CONNECT; process it so credentials are applied.
     manager.handleClient();  // CONNECT -> connect() -> state = CONNECTING
@@ -39,7 +39,7 @@ void test_network_manager_save_credentials() {
 // Test that begin() followed by handleClient() does not crash and produces
 // a valid IP string.
 void test_network_manager_no_crash_on_begin() {
-    NetworkManager manager;
+    McpNetworkManager manager;
     manager.begin();
     manager.handleClient();
     String ip = manager.getIPAddress();

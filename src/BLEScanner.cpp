@@ -321,7 +321,7 @@ void BLEScanner::clearResults() {
 void BLEScanner::onAdv(BLEAdvertisedDevice* adv) {
     if (adv == nullptr) return;
     AdvInput in;
-    in.mac = adv->getAddress().toString();
+    in.mac = adv->getAddress().toString().c_str();
     in.addrType = static_cast<uint8_t>(adv->getAddressType());
     in.rssi = adv->getRSSI();
     in.raw = adv->getPayload();
@@ -332,11 +332,11 @@ void BLEScanner::onAdv(BLEAdvertisedDevice* adv) {
     if (adv->haveName()) in.fields.name = adv->getName().c_str();
     for (int i = 0; i < adv->getServiceUUIDCount(); ++i) {
         if (!in.fields.servicesHex.empty()) in.fields.servicesHex += ",";
-        in.fields.servicesHex += adv->getServiceUUID(i).toString();
+        in.fields.servicesHex += adv->getServiceUUID(i).toString().c_str();
     }
     if (adv->haveManufacturerData()) {
-        std::string md = adv->getManufacturerData();
-        in.fields.manufacturer = hexEncode(reinterpret_cast<const uint8_t*>(md.data()),
+        const String md = adv->getManufacturerData();   // binary; String keeps the length
+        in.fields.manufacturer = hexEncode(reinterpret_cast<const uint8_t*>(md.c_str()),
                                            md.length());
     }
     ingestAdv(in);
@@ -445,7 +445,7 @@ void BLEScanner::onGapEvent(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t
     switch (event) {
 #if BLE_EXT_SCAN
         case ESP_GAP_BLE_EXT_ADV_REPORT_EVT: {
-            const esp_ble_gap_ext_adv_reprot_t& r = param->ext_adv_report.params;
+            const esp_ble_gap_ext_adv_report_t& r = param->ext_adv_report.params;
             char mac[18];
             snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x", r.addr[0], r.addr[1],
                      r.addr[2], r.addr[3], r.addr[4], r.addr[5]);

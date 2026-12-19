@@ -109,6 +109,8 @@ void test_read_only_whitelist(void) {
     TEST_ASSERT_TRUE(methodAllowed(Access::ReadOnly, "ble/scan/poll"));
     TEST_ASSERT_TRUE(methodAllowed(Access::ReadOnly, "ble/connect/results"));
     TEST_ASSERT_TRUE(methodAllowed(Access::ReadOnly, "bus/history/read"));
+    TEST_ASSERT_TRUE(methodAllowed(Access::ReadOnly, "buses/can/read"));
+    TEST_ASSERT_TRUE(methodAllowed(Access::ReadOnly, "buses/serial/read"));
 }
 
 void test_read_only_denies_state_changes(void) {
@@ -117,6 +119,10 @@ void test_read_only_denies_state_changes(void) {
     TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "ble/services/start"));
     TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "ble/disconnect"));
     TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "bus/history/config/set"));
+    TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "buses/can/send"));
+    TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "buses/can/config"));
+    TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "buses/serial/config"));
+    TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "qwiic/power"));
     // These start or stop the shared BLE scanner.
     TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "ble/scan"));
     TEST_ASSERT_FALSE(methodAllowed(Access::ReadOnly, "ble/scan/stop"));

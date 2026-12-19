@@ -22,7 +22,7 @@ typedef int wl_status_t;
 #define WIFI_AP     2
 #define WIFI_AP_STA 3
 
-// ─── WiFi events (subset used by NetworkManager) ─────────────────────────────
+// ─── WiFi events (subset used by McpNetworkManager) ─────────────────────────────
 typedef enum {
     ARDUINO_EVENT_WIFI_READY = 0,
     ARDUINO_EVENT_WIFI_STA_CONNECTED,
