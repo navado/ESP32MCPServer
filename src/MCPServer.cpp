@@ -211,6 +211,7 @@ std::string MCPServer::checkRequest(uint8_t clientId, const std::string& method,
 // ---------------------------------------------------------------------------
 
 std::string MCPServer::processMessage(uint8_t clientId, const std::string& json) {
+    { const uint32_t t = now(); lastMessageMs_.store(t ? t : 1u); }
     JsonDocument doc;
     DeserializationError err = deserializeJson(doc, json);
     if (err) {

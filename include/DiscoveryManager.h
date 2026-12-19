@@ -50,7 +50,7 @@ struct DiscoverySensorInfo {
 //   discoveryManager.announceCapabilityChange();
 //   // after sensor scan:
 //   discoveryManager.setSensors(devices);       // also triggers announcement
-//   // ... later, called by NetworkManager:
+//   // ... later, called by McpNetworkManager:
 //   discoveryManager.onNetworkConnected(ip);   // starts mDNS + sends first broadcast
 //   // ... in the periodic task:
 //   discoveryManager.update();                 // sends subsequent broadcasts

@@ -4,6 +4,7 @@
 #include <ArduinoJson.h>
 #include "MCPTypes.h"
 #include "AuthPolicy.h"
+#include <atomic>
 #include <functional>
 #include <string>
 #include <unordered_map>
@@ -175,6 +176,8 @@ public:
                           const std::string& url);
     auth::Access clientAccess(uint8_t clientId) const;
     size_t clientCount() const { return clients_.size(); }
+    // Time (clock) of the last message from any client; 0 = none yet.  Any task.
+    uint32_t lastMessageMs() const { return lastMessageMs_.load(); }
 
 private:
 
@@ -224,6 +227,7 @@ private:
     uint32_t          rateCapacity_ = 20;
     uint32_t          ratePerSec_   = 10;
     std::function<uint32_t()> clock_;
+    std::atomic<uint32_t> lastMessageMs_{0};
     uint32_t now() const;
 
     // Admission / authorization / rate checks for one request; returns an

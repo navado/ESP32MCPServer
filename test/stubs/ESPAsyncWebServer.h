@@ -1,6 +1,6 @@
 #pragma once
 // ESPAsyncWebServer.h stub for native builds.
-// Provides the minimal API surface used by NetworkManager.
+// Provides the minimal API surface used by McpNetworkManager.
 
 #include "Arduino.h"
 #include "LittleFS.h"

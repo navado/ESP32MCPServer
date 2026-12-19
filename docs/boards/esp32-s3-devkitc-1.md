@@ -123,10 +123,9 @@ build_flags =
 > Do not flash the `-n16r8` env on a module without PSRAM or with quad PSRAM (N8R2): the
 > octal memory mode is fixed at build time.
 
-All ESP32 envs extend `[esp32_base]`, which pins `platform = platformio/espressif32@6.9.0`
-(Arduino core 2.0.17).  Do not use an unqualified `espressif32`: on machines with a
-pioarduino / Arduino core 3.x platform installed it resolves to that platform, whose
-`Network/NetworkManager.h` shadows this project's header and breaks the build.
+All ESP32 envs extend `[esp32_base]`, which pins the pioarduino platform by release URL
+(55.03.313: Arduino core 3.3.13 on ESP-IDF 5.5.6).  Keep it pinned: a different core
+version changes the WiFi/BLE/TLS APIs this firmware compiles against.
 
 ### Memory plan
 

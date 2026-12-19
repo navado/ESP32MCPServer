@@ -9,7 +9,7 @@
 
 // ---------------------------------------------------------------------------
 // MockWebSocketClient
-// A minimal stand-alone client stub used by NetworkManager tests.
+// A minimal stand-alone client stub used by McpNetworkManager tests.
 // ---------------------------------------------------------------------------
 class MockWebSocketClient {
 public:

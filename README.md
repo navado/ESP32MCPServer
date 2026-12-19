@@ -42,6 +42,9 @@ Connect an AI agent directly to your hardware: query I2C sensors, parse NMEA 018
 | **ESP32-C3-DevKitM-1** | `esp32-c3-devkitm-1` | RISC-V @ 160 MHz | 4 MB | 400 KB | ✓ | ✗¹ | ✓ | GPIO8 |
 | **Adafruit HUZZAH32** | `adafruit-huzzah32` | Xtensa LX6 × 2 @ 240 MHz | 4 MB | 520 KB | ✓ | ✗¹ | ✓ | — |
 | **M5Stack Core ESP32** | `m5stack-core` | Xtensa LX6 × 2 @ 240 MHz | 16 MB | 520 KB | ✓ | ✗¹ | ✗ | — |
+| **ESP32MCPBoard** (lab / marine / obd) | `esp32mcp-board` | ESP32-S3-WROOM-1-N16R8 | 16 MB | 512 KB + 8 MB octal PSRAM | ✓ | 5.0 | ✓ | GPIO48 |
+
+**ESP32MCPBoard** is the custom board family from the ESP32MCPBoard project: one firmware image serves all three variants. At boot the firmware reads the board ID strap on GPIO2 and picks the variant (lab: RS-485/422 + TTL; marine: NMEA 2000 + opto-isolated NMEA 0183; obd: J1962 + wake comparator). Its pins come from `include/boards/board_esp32mcp_board.h`, which is **generated** from the circuit description by `ESP32MCPBoard/hardware/gen/fwheader.py`; do not edit it by hand. The console is the native USB-Serial/JTAG (there is no USB-UART bridge). See [ESP32MCPBoard](#esp32mcpboard) below.
 
 ¹ 4 MB-flash boards: the BLE stack + the MCP WebSocket server + OTA cannot all fit the 1.25 MB OTA app slot, so BLE is compiled out (the hardware still supports it). BLE is available on the ESP32-S3 (8 MB flash). `esp32-devkitc`, `esp32-c3-devkitm-1`, `adafruit-huzzah32` and `m5stack-core` also use a larger-app partition table (`partitions_4mb_ota.csv`): **upgrading an existing board requires one USB flash and re-uploading the filesystem** — see the board pages in [`docs/boards/`](docs/boards/) and the [CHANGELOG](CHANGELOG.md).
 
@@ -128,8 +131,8 @@ flowchart TD
 | IO9 | I2C SCL | All I2C sensors |
 | IO16 | UART1 RX | GPS / chart plotter TX |
 | IO17 | UART1 TX | GPS / chart plotter RX (optional) |
-| IO4 | CAN RX | TJA1050 / SN65HVD230 CRXD |
-| IO5 | CAN TX | TJA1050 / SN65HVD230 CTXD |
+| IO4 | CAN TX | transceiver TXD (SN65HVD230, or TCAN1042V with VIO = 3.3 V) |
+| IO5 | CAN RX | transceiver RXD |
 
 ### nRF52840-DK Pin Assignments
 
@@ -147,7 +150,7 @@ flowchart TD
 | 1 | ESP32-S3-DevKitC-1 | Main MCU |
 | 1 | BME280 breakout | Temperature / Humidity / Pressure |
 | 1 | MPU6050 breakout | 6-axis IMU (optional) |
-| 1 | TJA1050 or SN65HVD230 | CAN bus transceiver (optional) |
+| 1 | SN65HVD230 (3.3 V), or TCAN1042V / TCAN334 with VIO at 3.3 V | CAN bus transceiver (optional) |
 | 1 | GPS module (3.3 V UART) | NMEA 0183 position/time (optional) |
 | 2 | 4.7 kΩ resistors | I2C pull-ups |
 | — | Breadboard + jumpers | |
@@ -166,8 +169,8 @@ flowchart TD
                     │ IO10 │    S3    │       IO15 ├
                     │ IO11 └──────────┘       IO14 ├
                     │ IO12                    IO13 ├
-                    │ IO3                      IO4 ├─── CAN RX ← TJA1050
-                    │ IO46                     IO5 ├─── CAN TX → TJA1050
+                    │ IO3                      IO4 ├─── CAN TX → transceiver TXD
+                    │ IO46                     IO5 ├─── CAN RX ← transceiver RXD
                     │                               │
                     │    USB (flash / serial log)   │
                     └───────────────────────────────┘
@@ -206,23 +209,97 @@ VCC (3.3 V)              ─────── 3V3
 ### CAN Bus Wiring (NMEA 2000 / OBD-II)
 
 ```
-TJA1050 / SN65HVD230             ESP32-S3
-────────────────────             ────────
-CTXD                  ─────────── IO5 (CAN TX)
-CRXD                  ─────────── IO4 (CAN RX)
-VCC (5 V for TJA1050) ─────────── VIN / external 5 V
+SN65HVD230 (3.3 V)               ESP32-S3
+──────────────────               ────────
+TXD (D)               ─────────── IO4 (CAN TX)
+RXD (R)               ─────────── IO5 (CAN RX)
+VCC (3.3 V)           ─────────── 3V3
+RS                    ─────────── GND (high-speed mode)
 GND                   ─────────── GND
 CANH ──────────────── NMEA 2000 backbone / OBD-II CANH
 CANL ──────────────── NMEA 2000 backbone / OBD-II CANL
 ```
 
-> NMEA 2000 runs at 250 kbps. OBD-II runs at 500 kbps. Set the baud rate in your `CANBusReader` configuration accordingly.
+> **Use a transceiver with 3.3 V logic I/O.** A TJA1050 (or any 5 V-only transceiver) drives RXD to 5 V, which exceeds the ESP32's GPIO rating. Use an SN65HVD230 (3.3 V supply), or a 5 V transceiver with a separate I/O supply pin tied to 3.3 V, such as the TCAN1042V (VIO) used on ESP32MCPBoard or a TCAN334.
+>
+> NMEA 2000 runs at 250 kbit/s, OBD-II at 500 kbit/s. Set it with `buses/can/config` (persisted). The controller always boots in **listen-only** mode: it never ACKs or transmits until a client asks for normal mode.
+
+### ESP32MCPBoard
+
+| GPIO | Function | Notes |
+|---|---|---|
+| IO2 | ADC: board ID strap | read ≥ 60 ms after boot; lab ~0.50 V, marine ~0.77 V, obd ~2.28 V; anything else = unknown, safe defaults |
+| IO1 | ADC: VIN sense | divider switched on by IO6 (HIGH) for ~5 ms per sample; ratio from the generated header |
+| IO4 / IO5 | CAN TX / RX | TCAN1042V, STB on IO47 (driven LOW while running) |
+| IO21 | TX-EN sense | SW3 position 2; LOW = ON. While open, CAN is forced listen-only and `buses/can/send` fails with `txDisabledByHardware` |
+| IO7 | termination sense | SW3 position 4; LOW = 120 Ω split termination ON |
+| IO8 / IO9 | Qwiic SDA / SCL | pull-ups sit on the switched Qwiic rail |
+| IO10 | Qwiic power | TPS2553 load switch, HIGH = on (on at boot; `qwiic/power`) |
+| IO16 / IO17 / IO38 | UART1 RX / TX / DE | lab: RS-485/422; marine: NMEA 0183 listener + talker; not connected on obd |
+| IO13 / IO14 | UART2 RX / TX | lab: TTL port; obd: K-line (not populated) |
+| IO12 | obd: wake comparator | LOW = VIN above the comparator threshold |
+| IO15 / IO18 / IO48 | CAN LED / serial LED / WS2812 | |
+
+`system/features` has a `power` object on every ESP32 board: `mode`, `frequencyScaling`, `deepSleep` and `wakeCause`. On ESP32MCPBoard it also reports the detected `board.variant`, `vin` (V), `termination`, `txEnable`, `qwiicPower`, the variant's capabilities, and warnings (for example termination ON on a marine or obd variant, or high CAN error counters).
+
+The `esp32mcp-board` env enables PSRAM ECC (`CONFIG_SPIRAM_ECC_ENABLE`). It keeps the module's PSRAM rated to 85 °C ambient instead of 65 °C, and reserves 1/16 of the PSRAM, leaving 7.5 of 8 MB usable.
+
+### Power management
+
+The firmware has two parts: a runtime mode on every ESP32 board, and deep sleep on the OBD board. `power/status` reports both, and `power/config` sets them (persisted in NVS `power`).
+
+**Runtime mode:**
+
+| Mode | CPU | WiFi | Light sleep |
+|------|-----|------|-------------|
+| `performance` | 240 MHz fixed | power save off (kept on while BLE runs: WiFi/BLE coexistence needs it) | no |
+| `balanced` (default) | 80–240 MHz frequency scaling | modem sleep | no |
+| `low` | 80–240 MHz | modem sleep | automatic, whenever every task is idle |
+
+- Frequency scaling and light sleep need `CONFIG_PM_ENABLE`, set by the ESP32-S3 envs. On the other boards only the WiFi setting applies.
+- **What keeps the chip out of light sleep:**
+  - the CAN controller, for as long as it runs: the TWAI driver holds a power-management lock;
+  - the serial bus while it receives;
+  - a USB host connected to the USB-Serial/JTAG port.
+
+  Light sleep therefore never drops a CAN frame, a UART byte or the console. On a board that is listening to CAN it also means no light sleep at all.
+- **BLE:** the controller uses modem sleep timed from the main crystal, because the module has no 32 kHz crystal.
+
+**Deep sleep (ESP32MCPBoard OBD):** `sleep: "auto"` is the default on the OBD variant, and the policy runs once a second.
+
+- **It never sleeps:**
+  - on USB power alone (VIN < 5 V);
+  - while a USB host is connected;
+  - while the alternator is charging (VIN ≥ `chargingVin`, 13.2 V).
+- **Engine off:** VIN has been below `chargingVin` for `idleBeforeSleepMs` (5 min), no CAN frame has arrived for `canQuietMs` and no MCP request for `clientQuietMs`. It then sleeps, waking on any of:
+  - the VIN comparator (GPIO12 low, engine running);
+  - CAN activity: the transceiver's standby wake-up pattern on RXD (GPIO5);
+  - the poll timer (`pollMs`, 30 min).
+
+  After a wake that was not a power-on, the wait is `wakeGraceMs` (60 s).
+- **Low battery:** VIN has been below `lowBatteryVin` (11.8 V) for `lowBatteryHoldMs` (60 s). It sleeps at once, even with clients connected, and wakes only on engine start or the timer.
+- **Wake-loop guard:** some cars keep their CAN bus busy after key-off. After `maxQuietCanWakes` (3) CAN wakes in a row with no charging and no client, CAN wake is not armed again until either is seen.
+- **On every wake:**
+  - CAN starts listen-only, as after any boot.
+  - Bitrate detection tries the rate it found before sleeping first.
+- **Timer wake:** a timer wake with nothing changed (engine off, on battery, no USB host within 0.3 s) goes straight back to sleep. This happens right after the VIN sample, about 1 s after reset and before WiFi or BLE start. Anything else boots normally.
+- **USB host while asleep:** a host plugged in while the board sleeps is only noticed at the next wake. Press reset to get the console at once.
+- **Current while parked** (`ESP32MCPBoard/hardware/sim/sleep_budget.py`, calculated, not measured):
+
+  | Figure | Typical | Worst case |
+  |---|---|---|
+  | Sleep floor | 0.07 mA | 0.12 mA |
+  | Average, including the 30-min timer rechecks | 0.08 mA | 0.13 mA |
+
+  Each key-off adds up to about 1.6 mAh for the quiet CAN wakes.
 
 ---
 
 ## Software Prerequisites
 
 - [PlatformIO Core](https://docs.platformio.org/en/stable/core/index.html) CLI or the PlatformIO IDE plugin for VS Code
+- ESP32 builds use the [pioarduino](https://github.com/pioarduino/platform-espressif32) platform: Arduino core 3.3.13 on ESP-IDF 5.5.6, pinned by release URL in `platformio.ini`.
+  - The ESP32-S3 envs set `custom_sdkconfig` (Bluedroid, power management, BLE modem sleep; ECC on `esp32mcp-board`). This rebuilds the Arduino libraries the first time an env is built, or when you switch to an S3 env with different settings, which takes a few minutes.
 - Python 3.8+
 - Git
 
@@ -297,7 +374,7 @@ When authentication is off every client has full control. Rate limits, the clien
 | Token | Key | Access |
 |---|---|---|
 | Full control | `token` | Every method |
-| Read-only (optional) | `ro_token` | Observation only, nothing that changes shared state: `initialize`, `resources/*`, `sensors/read`, `metrics/*`, `logs/query`, `bus/history/read`, `bus/history/config/get`, `ble/scan/poll`, `ble/connect/results`. Starting or stopping the shared BLE scan (`ble/scan`, `ble/scan/stop`, `ble/scan/results`, `ble/scan/payloads`), `sensors/i2c/scan` (it writes init commands to devices), `ble/connect`, `ble/services/*`, `ble/disconnect`, `logs/clear`, `bus/history/config/set` and any method not on the list need full control |
+| Read-only (optional) | `ro_token` | Observation only, nothing that changes shared state: `initialize`, `resources/*`, `sensors/read`, `metrics/*`, `logs/query`, `bus/history/read`, `bus/history/config/get`, `buses/can/read`, `buses/serial/read`, `ble/scan/poll`, `ble/connect/results`. Starting or stopping the shared BLE scan (`ble/scan`, `ble/scan/stop`, `ble/scan/results`, `ble/scan/payloads`), `sensors/i2c/scan` (it writes init commands to devices), `ble/connect`, `ble/services/*`, `ble/disconnect`, `logs/clear`, `bus/history/config/set`, `buses/*/config`, `buses/can/send`, `qwiic/power` and any method not on the list need full control |
 
 - When authentication is on and no token exists, a random 128-bit token is generated and printed on the serial console (`token show` prints it again).
 - Clients send it as `Authorization: Bearer <token>` or, from browsers (which cannot set WebSocket headers), as `?token=<token>`.
@@ -465,6 +542,10 @@ MCP Inspector: `npx @modelcontextprotocol/inspector`, then choose transport *Str
 | `bus_history_read`, `bus_history_config_get`, `bus_history_config_set` | `bus/history/*` |
 | `metrics_list`, `metrics_get`, `metrics_history`, `logs_clear` | `metrics/*`, `logs/clear` |
 | `system_features` | `system/features` |
+| `buses_can_read`, `buses_serial_read` | `buses/can/read`, `buses/serial/read` (live capture, ≤ 5 s) |
+| `buses_can_config`, `buses_can_send`, `buses_serial_config` | `buses/can/config`, `buses/can/send`, `buses/serial/config` |
+| `qwiic_power` | `qwiic/power` (ESP32MCPBoard only) |
+| `power_status`, `power_config` | `power/status`, `power/config` |
 | `ble_scan`, `ble_scan_poll`, `ble_scan_results`, `ble_scan_payloads`, `ble_scan_stop` | `ble/scan*` (BLE boards only) |
 | `ble_connect`, `ble_connect_results`, `ble_services_start`, `ble_services_results`, `ble_services_stop`, `ble_disconnect` | `ble/connect*`, `ble/services/*`, `ble/disconnect` |
 | `ble_write`, `ble_subscribe`, `ble_unsubscribe`, `ble_notifications` | `ble/write`, `ble/subscribe`, `ble/unsubscribe`, `ble/notifications` |
@@ -735,11 +816,24 @@ OTA takes priority over BLE: an authenticated firmware upload stops a running sc
     {"id":"ble.central.gatt","available":true,"state":"idle","conflictsWith":["ota","ble.peripheral"]},
     {"id":"ble.peripheral","available":false,"reason":"not implemented","state":"idle","conflictsWith":["ota","ble.central.scan","ble.central.gatt"]},
     {"id":"sensors.i2c","available":true,"state":"idle","conflictsWith":[]},
-    {"id":"bus.can","available":true,"state":"idle","conflictsWith":[]}
+    {"id":"bus.can","available":true,"state":"active","detail":"listen-only 250 kbit/s, error-active","conflictsWith":[]},
+    {"id":"bus.serial","available":true,"state":"active","detail":"4800 baud","conflictsWith":[]}
   ],
   "memoryPlan":{"mode":"psram","busHistoryInPsram":true,"busHistoryCap":1048576,"bleMaxDevices":64,"bleCaptureBytes":49152},
-  "board":"ESP32-S3-DevKitC-1"}}
+  "board":{"name":"ESP32MCPBoard","variant":"marine","strapMv":771,"vin":12.84,"termination":false,
+           "txEnable":false,"qwiicPower":true,
+           "capabilities":{"can":true,"rs485":false,"opto0183":true,"talker0183":true,"ttl":false,"kline":false,
+                           "wake":false,"uart1":true,"uart2":false,"defaultCanBitrate":250000,"termination":"off"}},
+  "buses":{
+    "can":{"running":true,"bitrate":250000,"mode":"listen-only","requestedMode":"listen-only","txEnable":false,
+           "state":"running","errorState":"error-active","busOff":false,"busOffCount":0,"recoveries":0,
+           "txErrorCounter":0,"rxErrorCounter":0,"rxFrames":5120,"txFrames":0,"rxMissed":0,"rxOverrun":0,
+           "txFailed":0,"busErrors":0,"arbLost":0},
+    "serial":{"available":true,"running":true,"baud":4800,"invertRx":false,"invertTx":false,
+              "bytes":40212,"lines":602,"nmeaLines":602,"otherLines":0,"overlong":0,"txBytes":0}}}}
 ```
+
+**Changed:** `board` used to be a string; it is now an object, with the board name in `board.name`. On other boards it holds only `name`. `buses.can` (CAN boards) and `buses.serial` report the bus state. The `device://features` resource carries the same document without the fast-changing fields (`vin`, frame and error counters), so it is re-published only on real state changes. `errorState` still shows when the error counters cross the warning / error-passive / bus-off levels.
 
 `state` is `idle`, `active` (with a `detail` such as `scanning`, `connecting`, `connected`, `discovering` or `flashing`) or `blocked` (with `blockedBy`).  A feature started by a client is **owned** by it, and is released when that client disconnects: its scan is stopped and its GATT link dropped, so a vanished client cannot hold the radio.
 
@@ -757,6 +851,56 @@ A request that cannot run gets a structured error instead of a bare `started:fal
  "data":{"feature":"ble.central.scan","blockedBy":"ble.central.scan","state":"scanning",
          "owner":"client#2","retryAfterMs":3400,"resolve":"ble/scan/stop"}}}
 ```
+
+### Live buses
+
+The CAN and UART1 buses run all the time and feed the [bus history](#bus-history). Each one has its own task that owns the driver.
+
+- **CAN** (TWAI): 125, 250, 500 or 1000 kbit/s. It boots in **listen-only** mode, so it never ACKs or transmits until normal mode is requested. It recovers from bus-off automatically, backing off from 100 ms up to 10 s between attempts. Every frame goes to the CAN history; OBD-II responses and known NMEA 2000 PGNs are also decoded into their histories.
+- **Serial** (UART1, 4800 baud by default): it splits the stream into lines. Lines that start with `$` or `!` go to the NMEA history.
+
+| Method | Params | Description |
+|---|---|---|
+| `buses/can/read` | `durationMs?` (≤ 5000, default 1000), `mode?` `parsed`\|`raw`, `maxFrames?` (≤ 500) | Frames received during the window, plus `bus` state. One read at a time (`-32010` otherwise). Read-only token allowed |
+| `buses/serial/read` | `durationMs?`, `mode?`, `maxLines?` (≤ 200) | Lines received during the window (`parsedNMEA` or `rawLines`), plus `bus` state. Read-only token allowed |
+| `buses/can/config` | `bitrate?` (`"auto"` or 125000/250000/500000/1000000), `listenOnly?` | Applies and returns the bus state. The bitrate is persisted; listen-only is not (every boot starts listen-only). `"auto"` is the default: see [CAN bitrate detection](#can-bitrate-detection) |
+| `buses/can/send` | `id`, `extended?`, `rtr?`, `data?` (hex, ≤ 8 bytes) | Sends one frame. Errors carry `data.error`: `txDisabledByHardware` (`-32013`, ESP32MCPBoard TX-EN switch open), `listenOnly` (`-32013`, resolve `buses/can/config`), `notRunning`, `busOff` (`-32010`, `retryAfterMs`), `txFailed` (`-32012`) |
+| `buses/serial/config` | `baud?`, `invertRx?`, `invertTx?` | Persisted |
+| `qwiic/power` | `action?` `on`\|`off`\|`cycle`, `offMs?` | ESP32MCPBoard only. Switches the Qwiic 3V3 rail and recovers the I2C bus; run `sensors/i2c/scan` afterwards |
+| `power/status` | none | Runtime mode, CPU MHz, what blocks light sleep, VIN and source, and on OBD the deep-sleep state, wake cause and time until sleep. Read-only tokens may call it |
+| `power/config` | `mode?` (`performance`\|`balanced`\|`low`), `sleep?` (`auto`\|`never`), `chargingVin?`, `lowBatteryVin?`, `idleBeforeSleepMs?`, `wakeGraceMs?`, `canQuietMs?`, `clientQuietMs?`, `lowBatteryHoldMs?`, `pollMs?`, `maxQuietCanWakes?` | Persisted; values are clamped to safe ranges. Returns `power/status` |
+
+#### CAN bitrate detection
+
+With `bitrate: "auto"` (the default until a rate is set), the controller listens in listen-only mode, so it never ACKs or transmits:
+
+1. It listens at 250 kbit/s, then 500 kbit/s, then 1 Mbit/s, for 2 s each.
+2. It keeps the first rate that receives at least 3 valid frames with fewer bus errors than frames. A wrong rate shows up as bus errors and no valid frames.
+3. Frames received during the winning window are replayed into the history.
+4. Normal mode, if requested, starts only after detection.
+
+While detecting:
+
+- `buses/can/read` returns a busy error (`state: "detectingBitrate"`) whose `retryAfterMs` covers the remaining windows.
+- `buses/can/send` returns `bitrateUnknown`.
+
+If no rate qualifies:
+
+- The controller stays in listen-only at 1 Mbit/s and drops what it receives.
+- `buses/can/read` returns a not-ready error asking for a rate (`resolve: "buses/can/config"`).
+- The bus status shows `bitrateDetect.state: "notDetected"`.
+- Detection repeats every 60 s.
+
+A silent bus cannot be detected passively. This happens with the ignition off, or on cars whose OBD port sits behind a gateway that only answers requests. Set the rate in those cases: OBD-II is normally 500 kbit/s, and NMEA 2000 and J1939 are 250 kbit/s. 125 kbit/s is never probed.
+
+```json
+{"jsonrpc":"2.0","id":9,"error":{"code":-32013,"message":"CAN transmit disabled by hardware",
+ "data":{"feature":"bus.can.tx","error":"txDisabledByHardware",
+         "reason":"the TX-EN switch (SW3 positions 1+2) is OFF; the controller is held in listen-only mode",
+         "resolve":"set SW3 positions 1 and 2 ON (physical access)"}}}
+```
+
+`sensors/i2c/scan` first clears a stuck I2C bus (9 SCL clocks + STOP). On ESP32MCPBoard it fails with `-32013` (resolve `qwiic/power`) while the Qwiic rail is off.
 
 ### Bluetooth (BLE)
 

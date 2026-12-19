@@ -38,7 +38,7 @@ bool fingerprintOf(const std::string& certPem, std::string& fp) {
                                     certPem.size() + 1);
     if (rc == 0) {
         uint8_t digest[32];
-        mbedtls_sha256_ret(crt.raw.p, crt.raw.len, digest, 0);
+        mbedtls_sha256(crt.raw.p, crt.raw.len, digest, 0);
         fp = fingerprintHex(digest, sizeof(digest));
     }
     mbedtls_x509_crt_free(&crt);
@@ -50,12 +50,10 @@ bool create(const std::string& hostname, const std::string& ipv4, Identity& out,
     mbedtls_ctr_drbg_context drbg;
     mbedtls_pk_context key;
     mbedtls_x509write_cert crt;
-    mbedtls_mpi serial;
     mbedtls_entropy_init(&entropy);
     mbedtls_ctr_drbg_init(&drbg);
     mbedtls_pk_init(&key);
     mbedtls_x509write_crt_init(&crt);
-    mbedtls_mpi_init(&serial);
     std::unique_ptr<unsigned char[]> buf(new unsigned char[2048]);
     bool ok = false;
     do {
@@ -72,7 +70,6 @@ bool create(const std::string& hostname, const std::string& ipv4, Identity& out,
         unsigned char sn[16];
         mbedtls_ctr_drbg_random(&drbg, sn, sizeof(sn));
         sn[0] &= 0x7F;   // positive serial
-        mbedtls_mpi_read_binary(&serial, sn, sizeof(sn));
 
         const std::string subject = "CN=" + hostname + ".local,O=ESP32 MCP Server";
         mbedtls_x509write_crt_set_version(&crt, MBEDTLS_X509_CRT_VERSION_3);
@@ -81,7 +78,7 @@ bool create(const std::string& hostname, const std::string& ipv4, Identity& out,
         mbedtls_x509write_crt_set_issuer_key(&crt, &key);
         if (mbedtls_x509write_crt_set_subject_name(&crt, subject.c_str()) ||
             mbedtls_x509write_crt_set_issuer_name(&crt, subject.c_str()) ||
-            mbedtls_x509write_crt_set_serial(&crt, &serial) ||
+            mbedtls_x509write_crt_set_serial_raw(&crt, sn, sizeof(sn)) ||
             mbedtls_x509write_crt_set_validity(&crt, "20250101000000", "20491231235959")) {
             err = "certificate fields failed"; break;
         }
@@ -122,7 +119,6 @@ bool create(const std::string& hostname, const std::string& ipv4, Identity& out,
         ok = fingerprintOf(out.certPem, out.fingerprint);
         if (!ok) err = "certificate does not parse";
     } while (false);
-    mbedtls_mpi_free(&serial);
     mbedtls_x509write_crt_free(&crt);
     mbedtls_pk_free(&key);
     mbedtls_ctr_drbg_free(&drbg);
